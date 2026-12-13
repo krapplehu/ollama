@@ -562,14 +562,34 @@ func isOllamaReasoningItemID(id string) bool {
 	if !ok {
 		return false
 	}
+	if suffix == "presearch" {
+		return true
+	}
 	if responseSuffix, ok := strings.CutPrefix(suffix, "resp_"); ok {
 		suffix = responseSuffix
+	}
+	if isBase32RandText(suffix) {
+		return true
 	}
 	if suffix == "" || len(suffix) > 6 {
 		return false
 	}
 	for _, char := range suffix {
 		if char < '0' || char > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isBase32RandText(s string) bool {
+	// crypto/rand.Text produces 26 characters from the unpadded RFC 4648 base32 alphabet.
+	if len(s) != 26 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < 'A' || c > 'Z') && (c < '2' || c > '7') {
 			return false
 		}
 	}

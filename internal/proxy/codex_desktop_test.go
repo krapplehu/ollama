@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/model/renderers"
 	"github.com/ollama/ollama/openai"
 	modelpkg "github.com/ollama/ollama/types/model"
@@ -1551,9 +1552,23 @@ func TestIsOllamaReasoningItemID(t *testing.T) {
 		{id: "rs_0", want: true},
 		{id: "rs_713083", want: true},
 		{id: "rs_resp_123456", want: true},
+		{id: "rs_DODGUHRQGH2RMNOPSKCKPPB3DM", want: true},
+		{id: "rs_resp_TZXQMDJOLT3LZCBY7K2FICDJFM", want: true},
+		{id: " rs_DODGUHRQGH2RMNOPSKCKPPB3DM ", want: true},
+		{id: "rs_presearch", want: true},
 		{id: "rs_1234567", want: false},
 		{id: "rs_resp_1234567", want: false},
 		{id: "rs_098c6fb068ce51bf016a9709ab7dcc87d185ecc21991f0f39c", want: false},
+		{id: "rs_dodguhrqgh2rmnopskckppb3dm", want: false},
+		{id: "rs_DODGUHRQGH2RMNOPSKCKPPB3D8", want: false},
+		{id: "rs_DODGUHRQGH2RMNOPSKCKPPB3D", want: false},
+		{id: "rs_DODGUHRQGH2RMNOPSKCKPPB3DMA", want: false},
+		{id: "rs_01ARZ3NDEKTSV4RRFFQ69G5FAV", want: false},
+		{id: "rs_DODGUHRQGH2RMNOPSKCKPPB3D=", want: false},
+		{id: "rs_resp_resp_DODGUHRQGH2RMNOPSKCKPPB3DM", want: false},
+		{id: "rs_resp_presearch", want: false},
+		{id: "rs_", want: false},
+		{id: "rs_resp_", want: false},
 		{id: "reasoning_123", want: false},
 	} {
 		if got := isOllamaReasoningItemID(test.id); got != test.want {
@@ -2181,5 +2196,94 @@ func TestCodexDesktopPassesThroughRedirectResponse(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "https://example.com/moved" || string(body) != "moved" {
 		t.Fatalf("redirect passthrough = %d %q %q", resp.StatusCode, resp.Header.Get("Location"), body)
+	}
+}
+
+func TestCodexDesktopNormalizesRandTextReasoningItemIDs(t *testing.T) {
+	responseID := openai.GenerateResponseID()
+	itemID := openai.GenerateMessageID()
+	nonStreamResp := openai.ToResponse("qwen3.5", responseID, itemID, api.ChatResponse{
+		Model:   "qwen3.5",
+		Message: api.Message{Role: "assistant", Thinking: "Let me inspect the repo first.", Content: "Done."},
+		Done:    true,
+	}, openai.ResponsesRequest{Model: "qwen3.5"})
+
+	var nonStreamReasoningID string
+	for _, item := range nonStreamResp.Output {
+		if item.Type == "reasoning" {
+			nonStreamReasoningID = item.ID
+		}
+	}
+	if nonStreamReasoningID == "" {
+		t.Fatal("ToResponse did not emit a reasoning item ID")
+	}
+
+	conv := openai.NewResponsesStreamConverter(openai.GenerateResponseID(), openai.GenerateMessageID(), "qwen3.5", openai.ResponsesRequest{Model: "qwen3.5"})
+	var streamReasoningID string
+	for _, ev := range conv.Process(api.ChatResponse{
+		Model:   "qwen3.5",
+		Message: api.Message{Role: "assistant", Thinking: "Checking files..."},
+	}) {
+		if ev.Event == "response.output_item.added" {
+			if m, ok := ev.Data.(map[string]any); ok {
+				if item, ok := m["item"].(map[string]any); ok && item["type"] == "reasoning" {
+					streamReasoningID, _ = item["id"].(string)
+				}
+			}
+		}
+	}
+	if streamReasoningID == "" {
+		t.Fatal("ResponsesStreamConverter did not emit a reasoning item ID")
+	}
+
+	payload, err := json.Marshal(map[string]any{
+		"model": "qwen3.5",
+		"input": []map[string]any{
+			{"type": "reasoning", "id": streamReasoningID, "encrypted_content": "Checking files..."},
+			{"type": "reasoning", "id": nonStreamReasoningID, "encrypted_content": "Let me inspect the repo first."},
+			{"type": "reasoning", "id": "rs_presearch", "encrypted_content": "Pre-search reasoning"},
+			{"type": "reasoning", "id": "rs_098c6fb068ce51bf016a9709ab7dcc87d185ecc21991f0f39c", "encrypted_content": "gAAAAAB-native"},
+			{"type": "message", "role": "user", "content": []map[string]any{{"type": "input_text", "text": "continue"}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ollamaOut, err := normalizeOllamaRequestBody(payload, routingModel{Slug: "qwen3.5"})
+	if err != nil {
+		t.Fatalf("normalizeOllamaRequestBody() error = %v", err)
+	}
+	var ollamaReq struct {
+		Input []map[string]any `json:"input"`
+	}
+	if err := json.Unmarshal(ollamaOut, &ollamaReq); err != nil {
+		t.Fatal(err)
+	}
+	if len(ollamaReq.Input) != 4 {
+		t.Fatalf("normalizeOllamaRequestBody kept %d items, want 4: %#v", len(ollamaReq.Input), ollamaReq.Input)
+	}
+	if ollamaReq.Input[0]["id"] != streamReasoningID || ollamaReq.Input[1]["id"] != nonStreamReasoningID || ollamaReq.Input[2]["id"] != "rs_presearch" || ollamaReq.Input[3]["type"] != "message" {
+		t.Fatalf("Ollama reasoning items were not preserved: %#v", ollamaReq.Input)
+	}
+
+	nativeOut, changed, err := normalizeNativeRequestBody(payload)
+	if err != nil {
+		t.Fatalf("normalizeNativeRequestBody() error = %v", err)
+	}
+	if !changed {
+		t.Fatal("normalizeNativeRequestBody() changed = false, want true")
+	}
+	var nativeReq struct {
+		Input []map[string]any `json:"input"`
+	}
+	if err := json.Unmarshal(nativeOut, &nativeReq); err != nil {
+		t.Fatal(err)
+	}
+	if len(nativeReq.Input) != 2 {
+		t.Fatalf("normalizeNativeRequestBody kept %d items, want 2: %#v", len(nativeReq.Input), nativeReq.Input)
+	}
+	if nativeReq.Input[0]["id"] != "rs_098c6fb068ce51bf016a9709ab7dcc87d185ecc21991f0f39c" || nativeReq.Input[1]["type"] != "message" {
+		t.Fatalf("native request normalization unexpected output: %#v", nativeReq.Input)
 	}
 }
